@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+import re
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -72,28 +73,42 @@ FORECAST_NAMES = {
 # Talking to the APIs
 # ---------------------------------------------------------------------------
 
-def get_json(url: str, params: dict, retries: int = 5) -> dict:
-    """GET a URL and return its JSON, waiting and retrying if rate limited."""
+def get_json(url: str, params: dict, retries: int = 6) -> dict:
+    """GET a URL and return its JSON, waiting as long as the server asks if rate limited."""
     for attempt in range(1, retries + 1):
-        response = requests.get(url, params=params, timeout=120)
+        response = requests.get(url, params=params, timeout=300)
         if response.status_code == 429:  # "Too Many Requests"
-            wait = 15 * attempt
-            print(f"    rate limited, waiting {wait} s (attempt {attempt}/{retries})")
+            print(f"    429 from server: {response.text[:200]}")
+            wait = server_wait_seconds(response) or 60 * attempt
+            wait += 5  # small safety margin
+            print(f"    waiting {wait} s (attempt {attempt}/{retries})")
             time.sleep(wait)
             continue
-        response.raise_for_status()  # turns any other HTTP error into an exception
+        response.raise_for_status()
         return response.json()
     raise RuntimeError(f"Gave up after {retries} rate-limited attempts: {url}")
 
 
-def month_chunks(start: str, end: str) -> list[tuple[str, date, date]]:
-    """Split [start, end) into calendar months: (label, chunk_start, chunk_end)."""
+def server_wait_seconds(response: requests.Response) -> int | None:
+    """Read how long the server wants us to wait, or None if it doesn't say."""
+    header = response.headers.get(
+        "Retry-After")  # standard HTTP header for this
+    if header and header.isdigit():
+        return int(header)
+    # "Try again in 37 seconds"
+    match = re.search(r"(\d+)\s*second", response.text)
+    return int(match.group(1)) if match else None
+
+
+def month_chunks(start: str, end: str, freq: str = "M") -> list[tuple[str, date, date]]:
+    """Split [start, end) into calendar months (freq="M") or years (freq="Y")."""
+    fmt = {"M": "%Y-%m", "Y": "%Y"}[freq]  # label format: "2024-01" or "2024"
     first, last = pd.Timestamp(start), pd.Timestamp(end)
     chunks = []
-    for period in pd.period_range(first, last - pd.Timedelta(days=1), freq="M"):
+    for period in pd.period_range(first, last - pd.Timedelta(days=1), freq=freq):
         chunk_start = max(period.start_time, first).date()
         chunk_end = min((period + 1).start_time, last).date()
-        chunks.append((period.strftime("%Y-%m"), chunk_start, chunk_end))
+        chunks.append((period.strftime(fmt), chunk_start, chunk_end))
     return chunks
 
 
@@ -110,7 +125,7 @@ def download_eds(dataset: str, start: str, end: str, areas: list[str]) -> pd.Dat
     folder = RAW_DIR / dataset
     folder.mkdir(parents=True, exist_ok=True)
     frames = []
-    for label, chunk_start, chunk_end in month_chunks(start, end):
+    for label, chunk_start, chunk_end in month_chunks(start, end, freq="Y"):
         cache = folder / f"{label}.parquet"
         if cache.exists() and is_finished(chunk_end):
             frames.append(pd.read_parquet(cache))
@@ -126,7 +141,7 @@ def download_eds(dataset: str, start: str, end: str, areas: list[str]) -> pd.Dat
         frame = pd.DataFrame(records)
         frame.to_parquet(cache, index=False)
         frames.append(frame)
-        time.sleep(1)  # be polite to a free public API
+        time.sleep(5)  # be polite to a free public API
     frames = [f for f in frames if not f.empty]
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
@@ -178,7 +193,8 @@ def clean_hourly_prices(raw: pd.DataFrame) -> pd.DataFrame:
 def clean_quarter_prices(raw: pd.DataFrame) -> pd.DataFrame:
     """DayAheadPrices (15-minute, from Oct 2025) -> hourly averages, same columns."""
     quarters = pd.DataFrame({
-        "time_utc": pd.to_datetime(raw["TimeUTC"]).dt.floor("h"),  # 10:15 -> 10:00
+        # 10:15 -> 10:00
+        "time_utc": pd.to_datetime(raw["TimeUTC"]).dt.floor("h"),
         "area": raw["PriceArea"],
         "price_eur": raw["DayAheadPriceEUR"].astype(float),
     })
@@ -187,7 +203,8 @@ def clean_quarter_prices(raw: pd.DataFrame) -> pd.DataFrame:
 
 def combine_prices(hourly: pd.DataFrame, from_quarters: pd.DataFrame) -> pd.DataFrame:
     """Stitch both price series and turn areas into columns: price_dk1, price_de."""
-    both = pd.concat([p for p in (hourly, from_quarters) if not p.empty], ignore_index=True)
+    both = pd.concat([p for p in (hourly, from_quarters)
+                     if not p.empty], ignore_index=True)
     both = both.drop_duplicates(subset=["time_utc", "area"], keep="last")
     wide = both.pivot(index="time_utc", columns="area", values="price_eur")
     wide.columns = [f"price_{area.lower()}" for area in wide.columns]
@@ -206,7 +223,8 @@ def clean_forecasts(raw: pd.DataFrame) -> pd.DataFrame:
         "type": raw["ForecastType"].map(FORECAST_NAMES),
         "value": raw["ForecastDayAhead"].astype(float),
     })
-    wide = frame.pivot_table(index="time_utc", columns="type", values="value", aggfunc="mean")
+    wide = frame.pivot_table(
+        index="time_utc", columns="type", values="value", aggfunc="mean")
     wide.columns = [f"{name}_fc_energinet" for name in wide.columns]
     return wide.sort_index()
 
@@ -216,14 +234,17 @@ def clean_weather(raw: pd.DataFrame, name: str) -> pd.DataFrame:
     frame = raw.copy()
     frame["time_utc"] = pd.to_datetime(frame.pop("time"))
     frame = frame.drop_duplicates(subset="time_utc").set_index("time_utc")
-    short = {var: var.replace("_previous_day2", "") for var in WEATHER_VARIABLES}
+    short = {var: var.replace("_previous_day2", "")
+             for var in WEATHER_VARIABLES}
     return frame.rename(columns=lambda c: f"{name}_{short.get(c, c)}")
 
 
 def hourly_index(start: str, end: str) -> pd.DatetimeIndex:
     """Every UTC hour from local midnight of start up to local midnight of end."""
-    first = pd.Timestamp(start, tz="Europe/Copenhagen").tz_convert("UTC").tz_localize(None)
-    last = pd.Timestamp(end, tz="Europe/Copenhagen").tz_convert("UTC").tz_localize(None)
+    first = pd.Timestamp(
+        start, tz="Europe/Copenhagen").tz_convert("UTC").tz_localize(None)
+    last = pd.Timestamp(
+        end, tz="Europe/Copenhagen").tz_convert("UTC").tz_localize(None)
     return pd.date_range(first, last, freq="h", inclusive="left", name="time_utc")
 
 
@@ -255,8 +276,10 @@ def quality_report(table: pd.DataFrame) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build data/processed/dk1_hourly.parquet")
-    parser.add_argument("--start", default="2023-01-01", help="first day, Danish time")
+    parser = argparse.ArgumentParser(
+        description="Build data/processed/dk1_hourly.parquet")
+    parser.add_argument("--start", default="2023-01-01",
+                        help="first day, Danish time")
     parser.add_argument("--end", default=(date.today() + timedelta(days=1)).isoformat(),
                         help="day after the last day, Danish time")
     args = parser.parse_args()
@@ -273,12 +296,14 @@ def main() -> None:
     )
 
     print("2/3 Energinet wind and solar forecasts")
-    forecasts = clean_forecasts(download_eds("Forecasts_Hour", start, end, ["DK1"]))
+    forecasts = clean_forecasts(download_eds(
+        "Forecasts_Hour", start, end, ["DK1"]))
 
     print("3/3 Weather forecasts made 48 hours ahead")
     weather_start = max(start, WEATHER_START)
     weather = [
-        clean_weather(download_weather(name, lat, lon, weather_start, end), name)
+        clean_weather(download_weather(
+            name, lat, lon, weather_start, end), name)
         for name, (lat, lon) in WEATHER_POINTS.items()
     ]
 
