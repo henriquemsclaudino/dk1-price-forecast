@@ -572,7 +572,7 @@ wheels = [
 [[package]]
 name = "dk1-price-forecast"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "holidays" },
     { name = "lightgbm" },
